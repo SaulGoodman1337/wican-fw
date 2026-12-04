@@ -51,6 +51,19 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           . $IDF_PATH/export.sh
+          # Upstream erzeugt dependencies.lock unter Windows: die Hashes der Git-Komponenten
+          # (CRLF) passen unter Linux nicht ("component is corrupted"). Commit bleibt gepinnt,
+          # nur die Hash-Pruefung fuer Git-Quellen faellt weg (nur im CI, Datei im Repo unveraendert).
+          python - <<'PY'
+          import yaml
+          p = 'dependencies.lock'
+          d = yaml.safe_load(open(p))
+          for name, dep in d.get('dependencies', {}).items():
+              if dep.get('source', {}).get('type') == 'git':
+                  dep.pop('component_hash', None)
+                  print('Hash-Pruefung aus fuer', name, dep.get('version'))
+          yaml.safe_dump(d, open(p, 'w'), sort_keys=False)
+          PY
           idf.py build
           idf.py merge-bin -o merged.bin
 

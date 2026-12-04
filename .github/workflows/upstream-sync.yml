@@ -1,0 +1,104 @@
+# Holt taeglich meatpiHQ/wican-fw (Zweig wican-pro) und merged ihn in vze-pro.
+# Ablauf: Merge auf Hilfszweig auto/upstream-merge -> Testbuild -> erst dann vze-pro vorspulen
+# und Release bauen. Bei Konflikt oder rotem Build: Issue statt Merge, vze-pro bleibt unberuehrt.
+name: Upstream automatisch mergen
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.m.outputs.changed }}
+      upstream: ${{ steps.m.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: vze-pro
+          fetch-depth: 0
+      - id: m
+        name: Upstream mergen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "wican-vze-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/meatpiHQ/wican-fw.git
+          git fetch -q upstream wican-pro
+          UP=$(git rev-parse FETCH_HEAD)
+          echo "upstream=$UP" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$UP" HEAD; then
+            echo "Upstream ${UP:0:8} ist schon enthalten."
+            echo "changed=0" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git push -q -f origin "$UP:refs/heads/upstream-wican-pro" || true
+          if ! git merge --no-edit -m "Upstream wican-pro ${UP:0:8} automatisch gemerged" "$UP"; then
+            FILES=$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')
+            git merge --abort
+            TITLE="Upstream-Merge-Konflikt (wican-pro ${UP:0:8})"
+            BODY=$(printf 'Der automatische Merge von meatpiHQ/wican-fw `wican-pro` @ `%s` in `vze-pro` hat Konflikte:\n\n%s\n\n`vze-pro` bleibt unveraendert. Konflikte von Hand loesen (Claude-Thread „VZE-Kamera auf WiCAN Pro umsetzen“).' "${UP:0:8}" "$FILES")
+            if ! gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number' | grep -q .; then
+              gh issue create --title "$TITLE" --body "$BODY"
+            fi
+            exit 1
+          fi
+          git push -q -f origin HEAD:refs/heads/auto/upstream-merge
+          echo "changed=1" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: merge
+    if: needs.merge.outputs.changed == '1'
+    uses: ./.github/workflows/vze-build.yml
+    with:
+      ref: auto/upstream-merge
+      release: false
+
+  promote:
+    needs: [merge, build]
+    if: needs.merge.outputs.changed == '1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: auto/upstream-merge
+          fetch-depth: 0
+      - name: vze-pro vorspulen und Release starten
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch -q origin vze-pro
+          if ! git merge-base --is-ancestor origin/vze-pro HEAD; then
+            echo "vze-pro hat sich inzwischen bewegt, naechster Lauf merged neu."; exit 0
+          fi
+          if ! git push origin HEAD:refs/heads/vze-pro; then
+            gh issue create --title "Upstream-Merge konnte nicht gepusht werden (${{ needs.merge.outputs.upstream }})" \
+              --body "Push auf vze-pro abgelehnt. Haeufigster Grund: Upstream aendert Dateien unter .github/workflows, das darf der Actions-Token nicht. Zweig auto/upstream-merge von Hand nach vze-pro mergen."
+            exit 1
+          fi
+          gh workflow run vze-build.yml --ref vze-pro -f release=true
+
+  report-failure:
+    needs: [merge, build]
+    if: failure() && needs.merge.outputs.changed == '1'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TITLE="Upstream-Merge baut nicht (wican-pro ${{ needs.merge.outputs.upstream }})"
+          if ! gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$TITLE in:title" --json number --jq '.[0].number' | grep -q .; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" \
+              --body "Der Merge liegt auf auto/upstream-merge, der Testbuild ist rot: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. vze-pro bleibt unveraendert."
+          fi

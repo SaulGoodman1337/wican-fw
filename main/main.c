@@ -50,6 +50,7 @@
 #include "realdash.h"
 #include "slcan.h"
 #include "can.h"
+#include "vze_cam.h"
 #include "ble.h"
 #include "gvret.h"
 #include "sleep_mode.h"
@@ -275,6 +276,27 @@ static void can_tx_task(void *pvParameters)
 		uint8_t* msg_ptr = ucTCP_RX_Buffer.ucElement;
 		int temp_len = ucTCP_RX_Buffer.usLen;
 
+		/* VZE-Kamera: Textbefehl "VZE ..." (BLE/WLAN, jedes Protokoll) abfangen, siehe vze_cam.h */
+		{
+			static char vze_reply[160];
+			static xdev_buffer vze_rsp;
+			if(vze_cam_command(msg_ptr, temp_len, vze_reply, sizeof(vze_reply)))
+			{
+				QueueHandle_t *q = NULL;
+				if(ucTCP_RX_Buffer.dev_channel == DEV_BLE) q = &xmsg_ble_tx_queue;
+				else if(ucTCP_RX_Buffer.dev_channel == DEV_WIFI) q = &xMsg_Tx_Queue;
+				else if(ucTCP_RX_Buffer.dev_channel == DEV_WIFI_WS) q = &xmsg_ws_tx_queue;
+				if(q != NULL && *q != NULL)
+				{
+					vze_rsp.usLen = strlen(vze_reply);
+					memcpy(vze_rsp.ucElement, vze_reply, vze_rsp.usLen);
+					vze_rsp.dev_channel = ucTCP_RX_Buffer.dev_channel;
+					xQueueSend(*q, (void*)&vze_rsp, pdMS_TO_TICKS(10));
+				}
+				continue;
+			}
+		}
+
 		if(config_server_ws_connected())
 		{
 			if(ucTCP_RX_Buffer.dev_channel == DEV_WIFI_WS)
@@ -402,6 +424,7 @@ static void can_rx_task(void *pvParameters)
 		// }
         while(can_receive(&rx_msg, 0) ==  ESP_OK)
         {
+			vze_cam_on_rx(&rx_msg);
 //        	num_msg++;
 
         	process_led(1);
@@ -983,6 +1006,20 @@ void app_main(void)
 //
 //		mqtt_init((char*)&uid[0], CONNECTED_LED_GPIO_NUM, &xmsg_mqtt_rx_queue);
 //	}
+	/* VZE-Kamera: braucht den TWAI-Controller im Normalmodus (senden + quittieren), egal welches
+	 * Protokoll gewaehlt ist. Bei ELM327/AutoPID ist der TWAI sonst aus. */
+	vze_cam_init();
+	if(vze_cam_enabled())
+	{
+		if(can_is_silent() || !can_is_enabled())
+		{
+			can_disable();
+			can_set_bitrate(can_datarate != -1 ? can_datarate : CAN_500K);
+			can_set_silent(0);
+			can_enable();
+		}
+	}
+
 	vehicle_config_t vehicle_config;
 	if(config_server_get_sleep_volt(&vehicle_config.voltage_at_ignition) == -1)
 	{

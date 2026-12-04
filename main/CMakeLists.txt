@@ -28,6 +28,7 @@ set(srcs
     "console.c"
     "hw_config.c"
     "dev_status.c"
+    "vze_cam.c"
     "obd2_standard_pids.c"
     "smartconnect.c"
     "vehicle.c"

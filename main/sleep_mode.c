@@ -56,6 +56,7 @@
 #include "wc_mdns.h"
 #include "vpn_manager.h"
 #include "restart_tracker.h"
+#include "vze_cam.h"
 
 // #define TAG 		__func__
 #define TAG         "SLEEP_MODE"
@@ -951,6 +952,11 @@ void light_sleep_task(void *pvParameters)
                         ESP_LOGI(TAG, "Battery voltage recovered (%.2fV)", battery_voltage);
                         current_state = STATE_NORMAL;
                     } 
+                    else if (vze_cam_hold_awake())
+                    {
+                        /* VZE-Kamera: Kombi-Sitzung aktiv, nicht einschlafen */
+                        wc_timer_set(&sleep_timer, sleep_time);
+                    }
                     else if (wc_timer_is_expired(&sleep_timer))
 					{
                         ESP_LOGI(TAG, "Low voltage timeout expired, entering sleep mode");
@@ -1086,9 +1092,17 @@ void light_sleep_task(void *pvParameters)
             ESP_LOGW(TAG, "Sleep...");
             ESP_LOGW(TAG, "Wake time: %lld", (esp_timer_get_time()-waketime)/1000);
             esp_sleep_enable_timer_wakeup(2*1000000);
+            vze_cam_sleep_prepare();
             esp_light_sleep_start();
             waketime = esp_timer_get_time();
             ESP_LOGW(TAG, "Wakeup...");
+            if(vze_cam_woke_by_can())
+            {
+                /* VZE-Kamera: Bus-Aktivitaet (Kombi wach) -> wie beim Spannungs-Wecken neu starten */
+                restart_tracker_restart(RESTART_TRACKER_PLANNED_REASON_POWER_WAKE,
+                                        RESTART_TRACKER_SOURCE_SLEEP_MODE,
+                                        RESTART_TRACKER_FLAG_NONE);
+            }
 
             static uint8_t elm327_sleep_retries = 0;
 

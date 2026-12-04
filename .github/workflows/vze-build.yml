@@ -1,0 +1,109 @@
+# Baut die WiCAN-Pro-Firmware mit VZE-Kamera (ESP-IDF 6.0.2, Ziel esp32s3).
+# - Push auf vze-pro oder manueller Start: bauen + GitHub-Release anlegen
+# - Pull Request: nur bauen
+# - Aufruf aus upstream-sync.yml (workflow_call): Merge-Stand bauen, ohne Release
+name: VZE Firmware bauen
+
+on:
+  push:
+    branches: [vze-pro]
+    paths-ignore: ['docs/**', '**.md']
+  pull_request:
+    branches: [vze-pro]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Release anlegen'
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      release:
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vze-build-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.0.2
+    outputs:
+      tag: ${{ steps.pack.outputs.tag }}
+      sha: ${{ steps.pack.outputs.sha }}
+      base: ${{ steps.pack.outputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Bauen
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . $IDF_PATH/export.sh
+          idf.py build
+          idf.py merge-bin -o merged.bin
+
+      - name: Dateien einsammeln
+        id: pack
+        shell: bash
+        run: |
+          SHA=$(git rev-parse --short=8 HEAD)
+          DATE=$(date -u +%Y%m%d)
+          APP=$(ls build/wican-fw_*.bin | head -1)
+          mkdir -p out
+          cp "$APP" "out/wican-pro-vze-${DATE}-${SHA}-ota.bin"
+          cp build/merged.bin "out/wican-pro-vze-${DATE}-${SHA}-komplett-usb.bin"
+          cp build/bootloader/bootloader.bin build/partition_table/partition-table.bin build/flasher_args.json out/
+          git remote add upstream https://github.com/meatpiHQ/wican-fw.git 2>/dev/null || true
+          git fetch -q upstream wican-pro && BASE=$(git merge-base HEAD FETCH_HEAD | cut -c1-8) || BASE="?"
+          (cd out && sha256sum * > SHA256SUMS)
+          echo "tag=vze-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "base=${BASE}" >> "$GITHUB_OUTPUT"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wican-pro-vze-${{ steps.pack.outputs.sha }}
+          path: out/
+
+  release:
+    needs: build
+    if: github.event_name == 'push' || inputs.release == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wican-pro-vze-${{ needs.build.outputs.sha }}
+          path: out
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          SHA: ${{ needs.build.outputs.sha }}
+          BASE: ${{ needs.build.outputs.base }}
+        run: |
+          cat > notes.md <<NOTES
+          WiCAN Pro Firmware mit VZE-Kamera-Emulator (BAP LSG 0x21) fuer Golf 7 mit Gateway-Routing.
+
+          - Stand \`${SHA}\`, Upstream-Basis meatpiHQ/wican-fw \`wican-pro\` @ \`${BASE}\`
+          - \`*-ota.bin\`: in der WiCAN-Weboberflaeche unter Firmware-Update hochladen. Zurueck jederzeit mit der Original-Firmware per OTA.
+          - \`*-komplett-usb.bin\`: kompletter Flash-Inhalt ab 0x0 fuer USB/esptool (nur Notfall).
+          - Befehle ueber BLE/WLAN: \`VZE <km/h>\`, \`VZE ?\`, \`VZE ON|OFF\`, \`VZE IDLE <min>\`, \`VZE TTL <min>\`
+          - Log: \`vze.log\` auf der microSD des WiCAN
+          NOTES
+          FULL=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq .sha)
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --target "$FULL" \
+            --title "WiCAN Pro VZE ${TAG#vze-}" --notes-file notes.md || \
+          gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
